@@ -1,0 +1,147 @@
+Header
+  - name := Min_worker
+/*
+  Active object worker for single-pass JS/TS minification (-cop).
+*/
+  - include := `
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+static inline int is_ident(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+static size_t lminify_buffer(const unsigned char *src, size_t len, unsigned char *dst) {
+  size_t i = 0, o = 0;
+  unsigned char last_out = 0;
+  int need_space = 0;
+
+  while (i < len) {
+    unsigned char c = src[i];
+
+    // Whitespace
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (is_ident(last_out)) need_space = 1;
+      i++;
+      continue;
+    }
+
+    // Comments
+    if (c == '/' && i + 1 < len) {
+      if (src[i + 1] == '/') {
+        i += 2;
+        while (i < len && src[i] != '\n') i++;
+        if (is_ident(last_out)) need_space = 1;
+        continue;
+      }
+      if (src[i + 1] == '*') {
+        i += 2;
+        while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) i++;
+        i += (i + 1 < len) ? 2 : 1;
+        if (is_ident(last_out)) need_space = 1;
+        continue;
+      }
+    }
+
+    // String literals: ", ', backtick (96)
+    if (c == '"' || c == '\'' || c == 96) {
+      if (need_space && is_ident(c)) dst[o++] = ' ';
+      need_space = 0;
+      unsigned char q = c;
+      dst[o++] = src[i++];
+      while (i < len) {
+        unsigned char sc = src[i++];
+        dst[o++] = sc;
+        if (sc == '\\' && i < len) {
+          dst[o++] = src[i++];
+        } else if (sc == q) {
+          break;
+        }
+      }
+      last_out = q;
+      continue;
+    }
+
+    if (need_space && is_ident(c) && is_ident(last_out)) {
+      dst[o++] = ' ';
+    }
+    need_space = 0;
+    dst[o++] = c;
+    last_out = c;
+    i++;
+  }
+  return o;
+}
+
+static void lminify_file(const char *path, int write_out, long long *in_b, long long *out_b) {
+#ifdef _WIN32
+  HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  if (h == INVALID_HANDLE_VALUE) return;
+  LARGE_INTEGER fsz;
+  if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0) { CloseHandle(h); return; }
+  size_t sz = (size_t)fsz.QuadPart;
+  unsigned char *src = (unsigned char*)malloc(sz);
+  DWORD nr = 0;
+  ReadFile(h, src, (DWORD)sz, &nr, NULL);
+  CloseHandle(h);
+  sz = nr;
+#else
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  fseek(f, 0, SEEK_END);
+  long lsz = ftell(f);
+  if (lsz <= 0) { fclose(f); return; }
+  size_t sz = (size_t)lsz;
+  fseek(f, 0, SEEK_SET);
+  unsigned char *src = (unsigned char*)malloc(sz);
+  sz = fread(src, 1, sz, f);
+  fclose(f);
+#endif
+  unsigned char *dst = (unsigned char*)malloc(sz + 1);
+  size_t out_sz = lminify_buffer(src, sz, dst);
+  if (write_out) {
+    char out_path[4096];
+    snprintf(out_path, sizeof(out_path), "%s.min.js", path);
+    FILE *of = fopen(out_path, "wb");
+    if (of) { fwrite(dst, 1, out_sz, of); fclose(of); }
+  }
+  *in_b += (int)sz;
+  *out_b += (int)out_sz;
+  free(src);
+  free(dst);
+}
+`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Private
+
+  + in_bytes:Int
+  + out_bytes:Int
+
+Public
+
+  - new:Self <- clone
+
+  - process (path:String, write_out:Int) <-
+  ( + p_ext:C_array Char
+    + ib, ob:Int
+    p_ext := path.to_external
+    ib := in_bytes
+    ob := out_bytes
+    `lminify_file(@p_ext, (int)@write_out, &@ib, &@ob)`
+    in_bytes := ib
+    out_bytes := ob
+  )
+
+  - flush_to r:Min_reducer <-
+  ( r.done (in_bytes, out_bytes)
+  )
